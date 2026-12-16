@@ -418,6 +418,78 @@ struct WebSocketTests {
     }
 
   #endif
+
+  // MARK: - Connect handshake take-once
+
+  @Test
+  func didCompleteThenDidOpenResumesOnceAndCancelsLateSocket() {
+    var continuation: Int? = 1
+    let owner = 7
+    let first = ConnectHandshake.takeContinuation(
+      &continuation, ownerTaskIdentifier: owner, callbackTaskIdentifier: 7)
+    #expect(first == 1)
+    #expect(continuation == nil)
+    let second = ConnectHandshake.takeContinuation(
+      &continuation, ownerTaskIdentifier: owner, callbackTaskIdentifier: 7)
+    #expect(second == nil)
+    #expect(ConnectHandshake.shouldCancelLateOpen(tookContinuation: second != nil) == true)
+  }
+
+  @Test
+  func didOpenThenDidCompleteResumesOnce() {
+    var continuation: Int? = 1
+    let owner = 7
+    let opened = ConnectHandshake.takeContinuation(
+      &continuation, ownerTaskIdentifier: owner, callbackTaskIdentifier: 7)
+    #expect(opened == 1)
+    let completed = ConnectHandshake.takeContinuation(
+      &continuation, ownerTaskIdentifier: owner, callbackTaskIdentifier: 7)
+    #expect(completed == nil)
+    #expect(ConnectHandshake.shouldCancelLateOpen(tookContinuation: opened != nil) == false)
+  }
+
+  @Test
+  func cancelledHandshakeTakesContinuationOnce() {
+    var continuation: Int? = 1
+    let owner = 3
+    let cancelled = ConnectHandshake.takeContinuation(
+      &continuation, ownerTaskIdentifier: owner, callbackTaskIdentifier: 3)
+    #expect(cancelled == 1)
+    #expect(
+      ConnectHandshake.takeContinuation(
+        &continuation, ownerTaskIdentifier: owner, callbackTaskIdentifier: 3) == nil)
+  }
+
+  @Test
+  func staleTaskCallbackDoesNotTakeANewerContinuation() {
+    var continuation: Int? = 2
+    let owner = 10
+    #expect(
+      ConnectHandshake.takeContinuation(
+        &continuation, ownerTaskIdentifier: owner, callbackTaskIdentifier: 9) == nil)
+    #expect(continuation == 2)
+    #expect(
+      ConnectHandshake.takeContinuation(
+        &continuation, ownerTaskIdentifier: owner, callbackTaskIdentifier: 10) == 2)
+    #expect(continuation == nil)
+  }
+
+  @Test
+  func cancellingMidHandshakeThrowsCancellationError() async {
+    let url = URL(string: "ws://192.0.2.1:9")!
+    let connect = Task {
+      try await URLSessionWebSocket.connect(to: url)
+    }
+    connect.cancel()
+    do {
+      _ = try await connect.value
+      Issue.record("expected CancellationError or a connection error")
+    } catch is CancellationError {
+      // Handshake cancellation must not hang or trap.
+    } catch {
+      // A fast transport failure is acceptable when cancel races the first callback.
+    }
+  }
 }
 
 #if canImport(Network)

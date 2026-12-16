@@ -5,6 +5,35 @@ import Foundation
   import FoundationNetworking
 #endif
 
+/// Take-once handshake continuation for ``URLSessionWebSocket/connect(to:protocols:headers:session:)``.
+///
+/// `didOpen` and `didCompleteWithError` can both fire for one `URLSessionWebSocketTask`.
+/// Resuming the same `CheckedContinuation` twice traps. Each `connect()` call has its own
+/// state; `ownerTaskIdentifier` also ignores a stale task's callbacks if one session ever
+/// hosts more than one handshake.
+enum ConnectHandshake {
+  /// Returns the stored continuation and clears it. Returns `nil` when another callback
+  /// already took it, when the connect was cancelled, or when `callbackTaskIdentifier`
+  /// does not match the handshake's task.
+  static func takeContinuation<Resume>(
+    _ stored: inout Resume?,
+    ownerTaskIdentifier: Int?,
+    callbackTaskIdentifier: Int
+  ) -> Resume? {
+    if let owner = ownerTaskIdentifier, owner != callbackTaskIdentifier {
+      return nil
+    }
+    let taken = stored
+    stored = nil
+    return taken
+  }
+
+  /// A `didOpen` whose continuation was already taken must cancel that socket.
+  static func shouldCancelLateOpen(tookContinuation: Bool) -> Bool {
+    !tookContinuation
+  }
+}
+
 /// A WebSocket connection implementation using `URLSession`.
 ///
 /// This class provides a WebSocket connection built on top of `URLSessionWebSocketTask`.
@@ -74,8 +103,9 @@ final class URLSessionWebSocket: WebSocket {
     }
 
     struct MutableState {
-      var continuation: CheckedContinuation<URLSessionWebSocket, any Error>!
+      var continuation: CheckedContinuation<URLSessionWebSocket, any Error>?
       var webSocket: URLSessionWebSocket?
+      var ownerTaskIdentifier: Int?
     }
 
     let mutableState = LockIsolated(MutableState())
@@ -89,8 +119,8 @@ final class URLSessionWebSocket: WebSocket {
     // equivalent bug in `AsyncValueSubject`, supabase/supabase-swift#1154).
     let onComplete: @Sendable (URLSession, URLSessionTask, (any Error)?) -> Void = {
       session, task, error in
-      let afterUnlock: @Sendable () -> Void = mutableState.withValue {
-        if let webSocket = $0.webSocket {
+      let afterUnlock: @Sendable () -> Void = mutableState.withValue { state in
+        if let webSocket = state.webSocket {
           // There are three possibilities here:
           // 1. the peer sent a close Frame, `onWebSocketTaskClosed` was already
           //    called and `_connectionClosed` is a no-op.
@@ -109,9 +139,13 @@ final class URLSessionWebSocket: WebSocket {
           // failed before `onWebSocketTaskOpened`), so invalidate it here — otherwise
           // it (and its task/delegate) leak.
           session.finishTasksAndInvalidate()
-          let continuation = $0.continuation!
+          let continuation = ConnectHandshake.takeContinuation(
+            &state.continuation,
+            ownerTaskIdentifier: state.ownerTaskIdentifier,
+            callbackTaskIdentifier: task.taskIdentifier
+          )
           return {
-            continuation.resume(
+            continuation?.resume(
               throwing: WebSocketError.connection(
                 message: "connection ended unexpectedly",
                 error: error
@@ -119,11 +153,21 @@ final class URLSessionWebSocket: WebSocket {
             )
           }
         } else {
-          // `onWebSocketTaskOpened` should have been called and resumed continuation.
-          // So either there was an error creating the connection or a logic error.
+          // `onWebSocketTaskOpened` should have resumed the continuation. If it
+          // did not, finish the handshake with an error instead of trapping in
+          // debug or hanging in release.
+          session.finishTasksAndInvalidate()
+          let continuation = ConnectHandshake.takeContinuation(
+            &state.continuation,
+            ownerTaskIdentifier: state.ownerTaskIdentifier,
+            callbackTaskIdentifier: task.taskIdentifier
+          )
           return {
-            assertionFailure(
-              "expected an error or `onWebSocketTaskOpened` to have been called first"
+            continuation?.resume(
+              throwing: WebSocketError.connection(
+                message: "connection ended without opening",
+                error: URLError(.unknown)
+              )
             )
           }
         }
@@ -132,14 +176,25 @@ final class URLSessionWebSocket: WebSocket {
     }
     let onWebSocketTaskOpened: @Sendable (URLSession, URLSessionWebSocketTask, String?) -> Void = {
       session, task, `protocol` in
-      let (webSocket, continuation) = mutableState.withValue {
-        state -> (URLSessionWebSocket, CheckedContinuation<URLSessionWebSocket, any Error>) in
+      let afterUnlock: @Sendable () -> Void = mutableState.withValue { state in
+        guard
+          let continuation = ConnectHandshake.takeContinuation(
+            &state.continuation,
+            ownerTaskIdentifier: state.ownerTaskIdentifier,
+            callbackTaskIdentifier: task.taskIdentifier
+          )
+        else {
+          return {
+            task.cancel(with: .goingAway, reason: nil)
+            session.finishTasksAndInvalidate()
+          }
+        }
         let webSocket = URLSessionWebSocket(
           _task: task, _protocol: `protocol` ?? "", session: session)
         state.webSocket = webSocket
-        return (webSocket, state.continuation!)
+        return { continuation.resume(returning: webSocket) }
       }
-      continuation.resume(returning: webSocket)
+      afterUnlock()
     }
     let onWebSocketTaskClosed:
       @Sendable (URLSession, URLSessionWebSocketTask, Int?, Data?) -> Void =
@@ -189,11 +244,24 @@ final class URLSessionWebSocket: WebSocket {
     // `_Delegate.associatedTask`).
     (dedicatedSession.delegate as? _Delegate)?.associatedTask.setValue(task)
 
-    return try await withCheckedThrowingContinuation { continuation in
-      mutableState.withValue {
-        $0.continuation = continuation
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        mutableState.withValue {
+          $0.continuation = continuation
+          $0.ownerTaskIdentifier = task.taskIdentifier
+        }
+        task.resume()
       }
-      task.resume()
+    } onCancel: {
+      task.cancel(with: .goingAway, reason: nil)
+      let continuation = mutableState.withValue { state in
+        ConnectHandshake.takeContinuation(
+          &state.continuation,
+          ownerTaskIdentifier: state.ownerTaskIdentifier,
+          callbackTaskIdentifier: task.taskIdentifier
+        )
+      }
+      continuation?.resume(throwing: CancellationError())
     }
   }
 
